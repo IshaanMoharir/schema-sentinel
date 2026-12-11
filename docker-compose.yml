@@ -1,0 +1,15 @@
+services:
+  postgres-lab:
+    image: postgres:16
+    container_name: sentinel-pg16-lab
+    environment:
+      POSTGRES_USER: sentinel
+      POSTGRES_PASSWORD: sentinel_dev_password
+      POSTGRES_DB: sentinel_lab
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg16_lab_data:/var/lib/postgresql/data
+
+volumes:
+  pg16_lab_data:
