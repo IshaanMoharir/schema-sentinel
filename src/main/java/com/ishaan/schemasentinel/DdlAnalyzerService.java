@@ -13,9 +13,32 @@ import org.springframework.stereotype.Service;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 @Service
 public class DdlAnalyzerService {
+
+    private static final Pattern ALTER_TYPE_COLUMN = Pattern.compile(
+            "(?is)\\bALTER\\s+TABLE\\s+\\S+\\s+ALTER\\s+(?:COLUMN\\s+)?[\"`]?([a-zA-Z0-9_]+)[\"`]?\\s+(?:SET\\s+DATA\\s+)?TYPE\\b"
+    );
+    private static final Pattern VOLATILE_DEFAULT_EXPR = Pattern.compile(
+            "(?i)\\bDEFAULT\\s+(?:RANDOM\\(\\)|GEN_RANDOM_UUID\\(\\)|CLOCK_TIMESTAMP\\(\\)|TIMEOFDAY\\(\\)|TXID_CURRENT\\(\\)|PG_CURRENT_XACT_ID\\(\\))\\b"
+    );
+    private static final Pattern TX_START = Pattern.compile(
+            "(?i)^\\s*(?:BEGIN(?:\\s+(?:WORK|TRANSACTION))?|START\\s+TRANSACTION)\\b"
+    );
+    private static final Pattern TX_END = Pattern.compile(
+            "(?i)^\\s*(?:COMMIT|END|ROLLBACK|ABORT)(?:\\s+(?:WORK|TRANSACTION))?\\b"
+    );
+
+    private final SchemaIntrospector schemaIntrospector;
+    private final SchemaSimulator schemaSimulator = new SchemaSimulator();
+
+    public DdlAnalyzerService(SchemaIntrospector schemaIntrospector) {
+        this.schemaIntrospector = schemaIntrospector;
+    }
+
     private SchemaContext loadSchemaContext(String targetSchema) {
         if (schemaIntrospector == null) {
             return SchemaContext.empty();
@@ -41,11 +64,30 @@ public class DdlAnalyzerService {
             return SchemaContext.empty();
         }
     }
-    private final SchemaIntrospector schemaIntrospector;
-    private final SchemaSimulator schemaSimulator = new SchemaSimulator();
 
-    public DdlAnalyzerService(SchemaIntrospector schemaIntrospector) {
-        this.schemaIntrospector = schemaIntrospector;
+    private List<Index> loadIndexesSafe(String targetSchema) {
+        if (schemaIntrospector == null) {
+            return List.of();
+        }
+        try {
+            return schemaIntrospector.introspectIndexes(targetSchema);
+        } catch (Exception ex) {
+            return List.of();
+        }
+    }
+
+    private SchemaContext buildContextFromSnapshot(SchemaSnapshot baseSnapshot, DependencyGraph graph) {
+        if (baseSnapshot == null) {
+            return loadSchemaContext("public");
+        }
+        DependencyGraph effectiveGraph = graph != null ? graph : new DependencyGraph();
+        long tableRows = baseSnapshot.tables().stream()
+                .mapToLong(t -> (long) Math.max(0, t.estimatedRows()))
+                .sum();
+        long tableBytes = baseSnapshot.tables().stream()
+                .mapToLong(t -> Math.max(0L, t.totalSizeBytes()))
+                .sum();
+        return new SchemaContext(baseSnapshot, effectiveGraph, tableRows, tableBytes);
     }
 
     public DdlOperation analyze(String sql) throws JSQLParserException {
@@ -185,7 +227,7 @@ public class DdlAnalyzerService {
 
                     // 5. ALTER COLUMN ... TYPE
                     if (exprSql.contains(" TYPE ") || opName.contains("MODIFY") || opName.contains("ALTER")) {
-                        String col = expr.getColumnName() != null ? expr.getColumnName() : "unknown";
+                        String col = resolveAlterColumnName(expr.getColumnName(), rawSql, expr.toString());
                         String newType = extractAfterKeyword(expr.toString(), "TYPE");
                         ops.add(new Operation.AlterColumnType(table, col, newType.isBlank() ? "UNKNOWN" : newType));
                         continue;
@@ -213,7 +255,8 @@ public class DdlAnalyzerService {
                                 : "UNKNOWN";
                         boolean nullable = !exprSql.contains("NOT NULL");
                         String defaultExpr = exprSql.contains("DEFAULT") ? "PRESENT" : null;
-                        boolean defaultVolatile = exprSql.matches("(?s).*\\bDEFAULT\\s+(RANDOM\\(\\)|GEN_RANDOM_UUID\\(\\)|CLOCK_TIMESTAMP\\(\\)).*");
+                        boolean defaultVolatile = VOLATILE_DEFAULT_EXPR.matcher(expr.toString()).find()
+                                || VOLATILE_DEFAULT_EXPR.matcher(rawSql == null ? "" : rawSql).find();
                         ops.add(new Operation.AddColumn(table, col, colType, nullable, defaultExpr, defaultVolatile));
                     }
                 }
@@ -237,28 +280,44 @@ public class DdlAnalyzerService {
         return new Operation.UnknownOperation(rawSql, "Unsupported statement type: " + stmt.getClass().getSimpleName());
     }
 
+    private String resolveAlterColumnName(String astColumnName, String rawSql, String exprSql) {
+        if (astColumnName != null && !astColumnName.isBlank() && !"unknown".equalsIgnoreCase(astColumnName)) {
+            return stripQuotes(astColumnName);
+        }
+        Matcher rawMatcher = ALTER_TYPE_COLUMN.matcher(rawSql == null ? "" : rawSql);
+        if (rawMatcher.find()) {
+            return stripQuotes(rawMatcher.group(1));
+        }
+        Matcher exprMatcher = Pattern.compile("(?i)\\bALTER\\s+(?:COLUMN\\s+)?[\"`]?([a-zA-Z0-9_]+)[\"`]?\\b")
+                .matcher(exprSql == null ? "" : exprSql);
+        if (exprMatcher.find()) {
+            return stripQuotes(exprMatcher.group(1));
+        }
+        return "unknown";
+    }
+
     private String extractConstraintName(String exprSql) {
-        var m = java.util.regex.Pattern.compile("(?i)\\bCONSTRAINT\\s+([\"`]?[a-zA-Z0-9_]+[\"`]?)").matcher(exprSql);
+        Matcher m = Pattern.compile("(?i)\\bCONSTRAINT\\s+([\"`]?[a-zA-Z0-9_]+[\"`]?)").matcher(exprSql);
         return m.find() ? stripQuotes(m.group(1)) : "unnamed_constraint";
     }
 
     private String extractFirstParenToken(String exprSql, String afterKeyword) {
-        var m = java.util.regex.Pattern.compile("(?i)\\b" + afterKeyword + "\\s*\\(([^)]+)\\)").matcher(exprSql);
+        Matcher m = Pattern.compile("(?i)\\b" + afterKeyword + "\\s*\\(([^)]+)\\)").matcher(exprSql);
         return m.find() ? stripQuotes(m.group(1).split(",")[0].trim()) : "unknown";
     }
 
     private String extractReferencesTable(String exprSql) {
-        var m = java.util.regex.Pattern.compile("(?i)\\bREFERENCES\\s+([\"`]?[a-zA-Z0-9_.]+[\"`]?)").matcher(exprSql);
+        Matcher m = Pattern.compile("(?i)\\bREFERENCES\\s+([\"`]?[a-zA-Z0-9_.]+[\"`]?)").matcher(exprSql);
         return m.find() ? stripQuotes(m.group(1)) : "unknown";
     }
 
     private String extractReferencesColumn(String exprSql) {
-        var m = java.util.regex.Pattern.compile("(?i)\\bREFERENCES\\s+[^\\s(]+\\s*\\(([^)]+)\\)").matcher(exprSql);
+        Matcher m = Pattern.compile("(?i)\\bREFERENCES\\s+[^\\s(]+\\s*\\(([^)]+)\\)").matcher(exprSql);
         return m.find() ? stripQuotes(m.group(1).split(",")[0].trim()) : "unknown";
     }
 
     private String extractAfterKeyword(String sql, String keyword) {
-        var m = java.util.regex.Pattern.compile("(?i)\\b" + keyword + "\\s+([\"`]?[a-zA-Z0-9_().]+[\"`]?)").matcher(sql);
+        Matcher m = Pattern.compile("(?i)\\b" + keyword + "\\s+([\"`]?[a-zA-Z0-9_().]+[\"`]?)").matcher(sql);
         return m.find() ? stripQuotes(m.group(1)) : "";
     }
 
@@ -382,6 +441,7 @@ public class DdlAnalyzerService {
                 Math.round(throughput * 100.0) / 100.0
         );
     }
+
     private final List<Rule> rules = List.of(
             new RenameColumnRule(),
             new NoConcurrentIndexRule(),
@@ -406,17 +466,84 @@ public class DdlAnalyzerService {
             return List.of();
         }
 
+        SchemaContext context = loadSchemaContext("public");
+        List<Index> indexes = loadIndexesSafe("public");
+        List<String> rawStatements = splitStatementsForTxGuard(sql);
         Statements statements = CCJSqlParserUtil.parseStatements(sql);
         List<Finding> findings = new ArrayList<>();
+        int txDepth = 0;
 
-        for (Statement stmt : statements.getStatements()) {
-            String stmtSql = stmt.toString();
+        List<Statement> parsed = statements.getStatements();
+        for (int i = 0; i < parsed.size(); i++) {
+            Statement stmt = parsed.get(i);
+            String stmtSql = i < rawStatements.size() ? rawStatements.get(i) : stmt.toString();
+
+            if (TX_START.matcher(stmtSql).find()) {
+                txDepth++;
+                continue;
+            }
+            if (TX_END.matcher(stmtSql).find()) {
+                txDepth = Math.max(0, txDepth - 1);
+                continue;
+            }
+
             Operation op = toOperation(stmt, stmtSql);
+            if (txDepth > 0 && isConcurrentIndexOp(op)) {
+                findings.add(new Finding(
+                        "R-CONCURRENT-IN-TX",
+                        "HIGH",
+                        "Concurrent index operation inside an explicit transaction block",
+                        "ERROR / TRANSACTION ABORT",
+                        false,
+                        "PostgreSQL rejects CREATE/DROP INDEX CONCURRENTLY inside BEGIN...COMMIT blocks",
+                        "Execute CONCURRENTLY index DDL outside explicit transaction blocks"
+                ));
+            }
+
             for (Rule rule : rules) {
-                findings.addAll(rule.evaluate(op, SchemaContext.empty(), PgVersion.ofMajor(16)));
+                if (rule instanceof UnindexedForeignKeyRule fkRule) {
+                    findings.addAll(fkRule.evaluate(op, context, PgVersion.ofMajor(16), indexes));
+                } else {
+                    findings.addAll(rule.evaluate(op, context, PgVersion.ofMajor(16)));
+                }
             }
         }
         return findings;
+    }
+
+    private boolean isConcurrentIndexOp(Operation op) {
+        return (op instanceof Operation.CreateIndex ci && ci.concurrent())
+                || (op instanceof Operation.DropIndex di && di.concurrently());
+    }
+
+    private List<String> splitStatementsForTxGuard(String sql) {
+        List<String> parts = new ArrayList<>();
+        StringBuilder current = new StringBuilder();
+        boolean inSingleQuote = false;
+        boolean inDoubleQuote = false;
+
+        for (int i = 0; i < sql.length(); i++) {
+            char c = sql.charAt(i);
+            if (c == '\'' && !inDoubleQuote) {
+                inSingleQuote = !inSingleQuote;
+            } else if (c == '"' && !inSingleQuote) {
+                inDoubleQuote = !inDoubleQuote;
+            }
+            if (c == ';' && !inSingleQuote && !inDoubleQuote) {
+                String trimmed = current.toString().trim();
+                if (!trimmed.isEmpty()) {
+                    parts.add(trimmed);
+                }
+                current.setLength(0);
+            } else {
+                current.append(c);
+            }
+        }
+        String tail = current.toString().trim();
+        if (!tail.isEmpty()) {
+            parts.add(tail);
+        }
+        return parts;
     }
 
     public record MigrationCheckResult(
@@ -430,10 +557,16 @@ public class DdlAnalyzerService {
             throws JSQLParserException {
         Statement stmt = CCJSqlParserUtil.parse(sql);
         Operation op = toOperation(stmt, sql);
+        SchemaContext context = buildContextFromSnapshot(baseSnapshot, graph);
+        List<Index> indexes = loadIndexesSafe("public");
 
         List<Finding> findings = new ArrayList<>();
         for (Rule rule : rules) {
-            findings.addAll(rule.evaluate(op, SchemaContext.empty(), PgVersion.ofMajor(16)));
+            if (rule instanceof UnindexedForeignKeyRule fkRule) {
+                findings.addAll(fkRule.evaluate(op, context, PgVersion.ofMajor(16), indexes));
+            } else {
+                findings.addAll(rule.evaluate(op, context, PgVersion.ofMajor(16)));
+            }
         }
 
         String target = switch (op) {
