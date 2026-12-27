@@ -16,6 +16,37 @@ import java.util.Locale;
 
 @Service
 public class DdlAnalyzerService {
+    private SchemaContext loadSchemaContext(String targetSchema) {
+        if (schemaIntrospector == null) {
+            return SchemaContext.empty();
+        }
+        try {
+            SchemaSnapshot snapshot = schemaIntrospector.introspect(targetSchema);
+            List<ForeignKey> foreignKeys = schemaIntrospector.introspectForeignKeys(targetSchema);
+
+            DependencyGraph graph = new DependencyGraph();
+            for (ForeignKey fk : foreignKeys) {
+                graph.addEdge(fk.sourceTable(), fk.targetTable(), "FOREIGN_KEY");
+            }
+
+            long tableRows = snapshot.tables().stream()
+                    .mapToLong(t -> (long) Math.max(0, t.estimatedRows()))
+                    .sum();
+            long tableBytes = snapshot.tables().stream()
+                    .mapToLong(t -> Math.max(0L, t.totalSizeBytes()))
+                    .sum();
+
+            return new SchemaContext(snapshot, graph, tableRows, tableBytes);
+        } catch (Exception ex) {
+            return SchemaContext.empty();
+        }
+    }
+    private final SchemaIntrospector schemaIntrospector;
+    private final SchemaSimulator schemaSimulator = new SchemaSimulator();
+
+    public DdlAnalyzerService(SchemaIntrospector schemaIntrospector) {
+        this.schemaIntrospector = schemaIntrospector;
+    }
 
     public DdlOperation analyze(String sql) throws JSQLParserException {
         Statement stmt = CCJSqlParserUtil.parse(sql);
@@ -75,8 +106,13 @@ public class DdlAnalyzerService {
         if (stmt instanceof Drop drop) {
             String name = drop.getName() != null ? drop.getName().getName() : "unknown";
             String type = drop.getType() != null ? drop.getType().toUpperCase(Locale.ROOT) : "";
+
             if ("TABLE".equals(type) || normalized.matches("(?s).*\\bDROP\\s+TABLE\\b.*")) {
                 return new Operation.DropTable(name);
+            }
+            if ("INDEX".equals(type) || normalized.matches("(?s).*\\bDROP\\s+INDEX\\b.*")) {
+                boolean concurrently = normalized.matches("(?s).*\\bDROP\\s+INDEX\\s+CONCURRENTLY\\b.*");
+                return new Operation.DropIndex(name, "unknown", concurrently, false);
             }
             return new Operation.UnknownOperation(rawSql, "Unsupported DROP target: " + type);
         }
@@ -88,17 +124,85 @@ public class DdlAnalyzerService {
 
         if (stmt instanceof Alter alter) {
             String table = alter.getTable() != null ? alter.getTable().getName() : "unknown";
+            List<Operation> ops = new ArrayList<>();
+
+            // Table rename: ALTER TABLE foo RENAME TO bar
+            if (normalized.matches("(?s).*\\bRENAME\\s+TO\\b.*")) {
+                String newTable = extractAfterKeyword(rawSql, "RENAME TO");
+                if (!newTable.isBlank()) {
+                    return new Operation.RenameTable(table, newTable);
+                }
+            }
+
             if (alter.getAlterExpressions() != null) {
                 for (var expr : alter.getAlterExpressions()) {
+                    String exprSql = expr.toString().toUpperCase(Locale.ROOT);
                     String opName = expr.getOperation() != null ? expr.getOperation().name().toUpperCase(Locale.ROOT) : "";
+                    boolean notValid = exprSql.contains("NOT VALID");
+
+                    // 1. Constraint additions
+                    if (exprSql.contains("ADD CONSTRAINT") || exprSql.contains("FOREIGN KEY")
+                            || exprSql.contains("CHECK") || exprSql.contains("UNIQUE")) {
+                        String constraintName = extractConstraintName(expr.toString());
+
+                        if (exprSql.contains("FOREIGN KEY")) {
+                            String col = extractFirstParenToken(expr.toString(), "FOREIGN KEY");
+                            String targetTable = extractReferencesTable(expr.toString());
+                            String targetCol = extractReferencesColumn(expr.toString());
+                            ops.add(new Operation.AddForeignKey(table, col, targetTable, targetCol, notValid));
+                            continue;
+                        }
+                        if (exprSql.contains("CHECK")) {
+                            ops.add(new Operation.AddCheck(table, constraintName, notValid));
+                            continue;
+                        }
+                        if (exprSql.contains("UNIQUE")) {
+                            ops.add(new Operation.AddUnique(table, constraintName));
+                            continue;
+                        }
+                    }
+
+                    // 2. Constraint drops (not a column drop)
+                    if (exprSql.contains("DROP CONSTRAINT") || opName.contains("CONSTRAINT")) {
+                        ops.add(new Operation.UnknownOperation(expr.toString(), "DROP CONSTRAINT not yet mapped"));
+                        continue;
+                    }
+
+                    // 3. Column renames
+                    if (exprSql.contains("RENAME COLUMN") || opName.contains("RENAME")) {
+                        String oldCol = expr.getColumnName() != null ? expr.getColumnName() : "unknown";
+                        String newCol = extractAfterKeyword(expr.toString(), "TO");
+                        ops.add(new Operation.RenameColumn(table, oldCol, newCol.isBlank() ? "unknown" : newCol));
+                        continue;
+                    }
+
+                    // 4. SET NOT NULL
+                    if (exprSql.contains("SET NOT NULL")) {
+                        String col = expr.getColumnName() != null ? expr.getColumnName() : "unknown";
+                        ops.add(new Operation.SetNotNull(table, col));
+                        continue;
+                    }
+
+                    // 5. ALTER COLUMN ... TYPE
+                    if (exprSql.contains(" TYPE ") || opName.contains("MODIFY") || opName.contains("ALTER")) {
+                        String col = expr.getColumnName() != null ? expr.getColumnName() : "unknown";
+                        String newType = extractAfterKeyword(expr.toString(), "TYPE");
+                        ops.add(new Operation.AlterColumnType(table, col, newType.isBlank() ? "UNKNOWN" : newType));
+                        continue;
+                    }
+
+                    // 6. DROP COLUMN
                     if (opName.contains("DROP")) {
                         String col = (expr.getColumnName() != null && !expr.getColumnName().isBlank())
                                 ? expr.getColumnName()
                                 : (expr.getColDataTypeList() != null && !expr.getColDataTypeList().isEmpty()
                                 ? expr.getColDataTypeList().get(0).getColumnName()
                                 : "unknown");
-                        return new Operation.DropColumn(table, col);
+                        ops.add(new Operation.DropColumn(table, col));
+                        continue;
                     }
+
+                    // 7. ADD COLUMN
                     if (opName.contains("ADD")) {
                         String col = (expr.getColDataTypeList() != null && !expr.getColDataTypeList().isEmpty())
                                 ? expr.getColDataTypeList().get(0).getColumnName()
@@ -107,21 +211,59 @@ public class DdlAnalyzerService {
                                 && expr.getColDataTypeList().get(0).getColDataType() != null)
                                 ? expr.getColDataTypeList().get(0).getColDataType().getDataType()
                                 : "UNKNOWN";
-                        boolean nullable = !normalized.contains("NOT NULL");
-                        String defaultExpr = null;
-                        boolean defaultVolatile = false;
-                        if (normalized.contains("DEFAULT")) {
-                            defaultExpr = "PRESENT";
-                            defaultVolatile = normalized.matches("(?s).*\\bDEFAULT\\s+(RANDOM\\(\\)|GEN_RANDOM_UUID\\(\\)|CLOCK_TIMESTAMP\\(\\)|NOW\\(\\)).*");
-                        }
-                        return new Operation.AddColumn(table, col, colType, nullable, defaultExpr, defaultVolatile);
+                        boolean nullable = !exprSql.contains("NOT NULL");
+                        String defaultExpr = exprSql.contains("DEFAULT") ? "PRESENT" : null;
+                        boolean defaultVolatile = exprSql.matches("(?s).*\\bDEFAULT\\s+(RANDOM\\(\\)|GEN_RANDOM_UUID\\(\\)|CLOCK_TIMESTAMP\\(\\)).*");
+                        ops.add(new Operation.AddColumn(table, col, colType, nullable, defaultExpr, defaultVolatile));
                     }
                 }
             }
-            return new Operation.UnknownOperation(rawSql, "Unhandled ALTER expression");
+
+            if (ops.isEmpty()) {
+                return new Operation.UnknownOperation(rawSql, "Unhandled ALTER expression");
+            }
+            if (ops.size() == 1) {
+                return ops.get(0);
+            }
+            int heavyCount = (int) ops.stream()
+                    .filter(op -> op instanceof Operation.DropTable
+                            || op instanceof Operation.Truncate
+                            || op instanceof Operation.DropColumn
+                            || op instanceof Operation.AlterColumnType)
+                    .count();
+            return new Operation.MigrationBatch(heavyCount, false, false);
         }
 
         return new Operation.UnknownOperation(rawSql, "Unsupported statement type: " + stmt.getClass().getSimpleName());
+    }
+
+    private String extractConstraintName(String exprSql) {
+        var m = java.util.regex.Pattern.compile("(?i)\\bCONSTRAINT\\s+([\"`]?[a-zA-Z0-9_]+[\"`]?)").matcher(exprSql);
+        return m.find() ? stripQuotes(m.group(1)) : "unnamed_constraint";
+    }
+
+    private String extractFirstParenToken(String exprSql, String afterKeyword) {
+        var m = java.util.regex.Pattern.compile("(?i)\\b" + afterKeyword + "\\s*\\(([^)]+)\\)").matcher(exprSql);
+        return m.find() ? stripQuotes(m.group(1).split(",")[0].trim()) : "unknown";
+    }
+
+    private String extractReferencesTable(String exprSql) {
+        var m = java.util.regex.Pattern.compile("(?i)\\bREFERENCES\\s+([\"`]?[a-zA-Z0-9_.]+[\"`]?)").matcher(exprSql);
+        return m.find() ? stripQuotes(m.group(1)) : "unknown";
+    }
+
+    private String extractReferencesColumn(String exprSql) {
+        var m = java.util.regex.Pattern.compile("(?i)\\bREFERENCES\\s+[^\\s(]+\\s*\\(([^)]+)\\)").matcher(exprSql);
+        return m.find() ? stripQuotes(m.group(1).split(",")[0].trim()) : "unknown";
+    }
+
+    private String extractAfterKeyword(String sql, String keyword) {
+        var m = java.util.regex.Pattern.compile("(?i)\\b" + keyword + "\\s+([\"`]?[a-zA-Z0-9_().]+[\"`]?)").matcher(sql);
+        return m.find() ? stripQuotes(m.group(1)) : "";
+    }
+
+    private String stripQuotes(String s) {
+        return s == null ? "" : s.replace("\"", "").replace("`", "").trim();
     }
 
     private DdlOperation analyzeStatement(String sql, Statement stmt) {
@@ -241,23 +383,41 @@ public class DdlAnalyzerService {
         );
     }
     private final List<Rule> rules = List.of(
+            new RenameColumnRule(),
             new NoConcurrentIndexRule(),
-            new VolatileDefaultAddColumnRule(),
-            new DropTableRule(),
+            new SetNotNullRule(),
             new DropColumnRule(),
-            new TruncateRule()
+            new AddColumnNotNullWithoutDefaultRule(),
+            new AddForeignKeyRule(),
+            new VolatileDefaultAddColumnRule(),
+            new RenameTableRule(),
+            new DropTableRule(),
+            new AddUniqueRule(),
+            new TruncateRule(),
+            new UnindexedForeignKeyRule(),
+            new AlterColumnTypeRule(),
+            new AddCheckRule(),
+            new DropIndexRule(),
+            new MissingTimeoutsAndHeavyBatchRule()
     );
 
     public List<Finding> analyzeWithRules(String sql) throws JSQLParserException {
-        Statement stmt = CCJSqlParserUtil.parse(sql);
-        Operation op = toOperation(stmt, sql);
+        if (sql == null || sql.isBlank()) {
+            return List.of();
+        }
+
+        Statements statements = CCJSqlParserUtil.parseStatements(sql);
         List<Finding> findings = new ArrayList<>();
-        for (Rule rule : rules) {
-            findings.addAll(rule.evaluate(op, SchemaContext.empty(), PgVersion.ofMajor(16)));
+
+        for (Statement stmt : statements.getStatements()) {
+            String stmtSql = stmt.toString();
+            Operation op = toOperation(stmt, stmtSql);
+            for (Rule rule : rules) {
+                findings.addAll(rule.evaluate(op, SchemaContext.empty(), PgVersion.ofMajor(16)));
+            }
         }
         return findings;
     }
-    private final SchemaSimulator schemaSimulator = new SchemaSimulator();
 
     public record MigrationCheckResult(
             Operation operation,
@@ -273,7 +433,7 @@ public class DdlAnalyzerService {
 
         List<Finding> findings = new ArrayList<>();
         for (Rule rule : rules) {
-            findings.addAll(rule.evaluate(op, SchemaContext.empty(), PgVersion.ofMajor(16)));;
+            findings.addAll(rule.evaluate(op, SchemaContext.empty(), PgVersion.ofMajor(16)));
         }
 
         String target = switch (op) {
