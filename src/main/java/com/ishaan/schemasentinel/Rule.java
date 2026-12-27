@@ -1,4 +1,7 @@
 package com.ishaan.schemasentinel;
 
-public interface Rulw {
+import java.util.List;
+
+public interface Rule {
+    List<Finding> evaluate(Operation op, SchemaContext ctx, PgVersion version);
 }

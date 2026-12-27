@@ -1,4 +1,13 @@
 package com.ishaan.schemasentinel;
 
-public class Index {
-}
+import java.util.List;
+
+public record Index(
+        String name,
+        String tableName,
+        List<String> columns,
+        boolean unique,
+        boolean primary,
+        boolean valid,
+        String predicate
+) {}

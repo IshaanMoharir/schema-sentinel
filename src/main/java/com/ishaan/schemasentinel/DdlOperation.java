@@ -1,4 +1,10 @@
 package com.ishaan.schemasentinel;
 
-public class DdlOperation {
-}
+public record DdlOperation(
+        String rawSql,
+        String statementType,
+        String targetObject,
+        boolean concurrent,
+        String riskLevel,
+        String riskNote
+) {}
